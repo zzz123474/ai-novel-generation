@@ -1,0 +1,455 @@
+app:
+  description: 基于设定集与章节细纲的RAG小说生成MVP
+  icon: 📖
+  icon_background: "#DDEBFF"
+  mode: workflow
+  name: 大雍小说生成体MVP
+  use_icon_as_answer_icon: false
+dependencies: []
+kind: app
+version: 0.1.0
+workflow:
+  conversation_variables: []
+  environment_variables: []
+  features:
+    opening_statement: ""
+    retriever_resource:
+      enabled: true
+    sensitive_word_avoidance:
+      enabled: false
+    speech_to_text:
+      enabled: false
+    suggested_questions: []
+    suggested_questions_after_answer:
+      enabled: false
+    text_to_speech:
+      enabled: false
+    file_upload:
+      enabled: false
+    follow_up:
+      enabled: false
+  graph:
+    edges:
+      - id: e1
+        source: start
+        sourceHandle: source
+        target: parse_outline
+        targetHandle: target
+      - id: e2
+        source: parse_outline
+        sourceHandle: source
+        target: retrieve_setting
+        targetHandle: target
+      - id: e3
+        source: retrieve_setting
+        sourceHandle: source
+        target: role_limit
+        targetHandle: target
+      - id: e4
+        source: role_limit
+        sourceHandle: source
+        target: character_guard
+        targetHandle: target
+      - id: e5
+        source: character_guard
+        sourceHandle: source
+        target: mind_plan
+        targetHandle: target
+      - id: e6
+        source: mind_plan
+        sourceHandle: source
+        target: generate_chapter
+        targetHandle: target
+      - id: e7
+        source: generate_chapter
+        sourceHandle: source
+        target: mind_audit
+        targetHandle: target
+      - id: e8
+        source: mind_audit
+        sourceHandle: source
+        target: audit_chapter
+        targetHandle: target
+      - id: e9
+        source: audit_chapter
+        sourceHandle: source
+        target: end
+        targetHandle: target
+    nodes:
+      - id: start
+        type: custom
+        position:
+          x: 80
+          y: 180
+        data:
+          title: 开始
+          type: start
+          variables:
+            - label: 章节细纲
+              variable: outline
+              type: paragraph
+              required: true
+              max_length: 8000
+            - label: 章节号
+              variable: chapter_index
+              type: text-input
+              required: true
+              max_length: 32
+            - label: 目标字数
+              variable: target_words
+              type: number
+              required: true
+              default: 2500
+      - id: parse_outline
+        type: custom
+        position:
+          x: 360
+          y: 180
+        data:
+          title: 细纲解析
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是小说策划编辑。请将输入细纲解析成严格JSON，不输出任何额外文本。
+                输出结构：
+                {
+                  "chapter_goal": "本章目标",
+                  "scenes": [{"time":"", "location":"", "event":"", "participants":[""]}],
+                  "candidate_characters": [""],
+                  "must_conflicts": [""],
+                  "hooks": [""]
+                }
+            - role: user
+              text: |
+                章节号：{{#start.chapter_index#}}
+                细纲：
+                {{#start.outline#}}
+      - id: retrieve_setting
+        type: custom
+        position:
+          x: 670
+          y: 180
+        data:
+          title: 设定检索
+          type: knowledge-retrieval
+          query_variable_selector:
+            - parse_outline
+            - text
+          retrieval_mode: multiple
+          multiple_retrieval_config:
+            top_k: 6
+            score_threshold: 0.55
+            reranking_enable: false
+          dataset_ids: []
+      - id: role_limit
+        type: custom
+        position:
+          x: 980
+          y: 180
+        data:
+          title: 人物上限计算
+          type: code
+          code_language: python3
+          outputs:
+            must_appear_characters:
+              type: array[string]
+            optional_characters:
+              type: array[string]
+            max_characters_in_chapter:
+              type: number
+            allowed_characters:
+              type: array[string]
+            character_rule_text:
+              type: string
+          variables:
+            - variable: parsed_outline
+              value_selector:
+                - parse_outline
+                - text
+            - variable: outline_text
+              value_selector:
+                - start
+                - outline
+          code: |
+            import json
+            import re
+
+            def normalize_name(name):
+                return re.sub(r"[\\s\\u3000]+", "", str(name))[:12]
+
+            def main(parsed_outline: str, outline_text: str):
+                try:
+                    data = json.loads(parsed_outline)
+                except Exception:
+                    data = {"candidate_characters": [], "scenes": []}
+                candidates = data.get("candidate_characters", []) or []
+                scene_people = []
+                for scene in data.get("scenes", []) or []:
+                    if isinstance(scene, dict):
+                        participants = scene.get("participants", []) or []
+                        if isinstance(participants, list):
+                            scene_people.extend(participants)
+                merged = []
+                for n in candidates + scene_people:
+                    if not n:
+                        continue
+                    nn = normalize_name(n)
+                    if nn and nn not in merged:
+                        merged.append(nn)
+                core = ["顾长风", "沈未央", "牛壮", "顾庭轩", "元宝", "崔挽", "萧长歌", "叶红缨", "沈渊"]
+                for n in core:
+                    if n in str(outline_text) and n not in merged:
+                        merged.append(n)
+                if not merged:
+                    merged = ["顾长风"]
+                must_appear = merged[:5]
+                optional = merged[5:]
+                minimum = max(3, len(must_appear))
+                maximum = min(7, max(minimum, len(must_appear) + 1))
+                allowed = merged[:maximum]
+                rule = "仅允许实名人物：" + "、".join(allowed) + "。名单外人物只能以角色称呼出现，如伙计、侍女、护卫、掌柜，不得出现新的人名。"
+                return {
+                    "must_appear_characters": must_appear,
+                    "optional_characters": optional,
+                    "max_characters_in_chapter": maximum,
+                    "allowed_characters": allowed,
+                    "character_rule_text": rule
+                }
+      - id: character_guard
+        type: custom
+        position:
+          x: 1130
+          y: 180
+        data:
+          title: 人物名单守卫
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是章节约束编排器。输出严格JSON，不要输出其他文本。
+                输出结构：
+                {
+                  "allowed_characters": [""],
+                  "must_appear_characters": [""],
+                  "character_rule_text": ""
+                }
+            - role: user
+              text: |
+                allowed_characters={{#role_limit.allowed_characters#}}
+                must_appear_characters={{#role_limit.must_appear_characters#}}
+                character_rule_text={{#role_limit.character_rule_text#}}
+      - id: mind_plan
+        type: custom
+        position:
+          x: 1320
+          y: 180
+        data:
+          title: 章节心智编排
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是网文章节导演。输出严格JSON，不要输出额外文本。
+                输出结构：
+                {
+                  "chapter_type": "",
+                  "reader_effect": "",
+                  "primary_model": "",
+                  "secondary_models": ["", ""],
+                  "scene_beats": [
+                    {
+                      "scene": "",
+                      "goal": "",
+                      "model_usage": "",
+                      "visible_evidence": ["", ""]
+                    }
+                  ],
+                  "ending_hook_plan": "",
+                  "mind_model_rule_text": ""
+                }
+                规则：
+                1) 每章只允许1个主模型+2个副模型。
+                2) 可用模型：M1双轨制男主、M2信息阶梯叙事、M3扮猪吃虎递进、M4宠物喜剧工具、M5误会导致型幽默、M6多功能场景嵌套、M7冰山式信息释放、M8侧面烘托、M9视觉替代说明、M10断崖式情绪切换。
+                3) 前10章M1必须可见；连续2章不得没有M4；第一卷前10章的M3只能预演。
+            - role: user
+              text: |
+                章节号：{{#start.chapter_index#}}
+                细纲：{{#start.outline#}}
+                解析：{{#parse_outline.text#}}
+                必出人物：{{#role_limit.must_appear_characters#}}
+                可选人物：{{#role_limit.optional_characters#}}
+                允许实名：{{#role_limit.allowed_characters#}}
+      - id: generate_chapter
+        type: custom
+        position:
+          x: 1550
+          y: 180
+        data:
+          title: 正文生成
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.8
+          context:
+            enabled: true
+            variable_selector:
+              - retrieve_setting
+              - result
+          prompt_template:
+            - role: system
+              text: |
+                你是架空历史网文写手。按约束输出单章正文，不要解释。
+                约束：
+                1) 必须遵守检索到的设定信息，避免设定冲突。
+                2) 文风要快节奏、冲突密、对白充足。
+                3) 顾长风需体现懒而聪明、被迫营业。
+                4) 沈未央需体现外柔内刚、冷而不僵。
+                5) 人物总出场数不得超过 {{#role_limit.max_characters_in_chapter#}}。
+                6) {{#role_limit.character_rule_text#}}
+                7) 若需临时人物，只能用身份称呼，不得命名。
+                8) 禁止出现“命运齿轮、在这一刻、本章将、不由得、嘴角微微上扬”等AI腔模板句。
+                9) 每400字至少包含1段有效对话，避免说明文口吻。
+                10) 字数控制在 {{#start.target_words#}} ± 200。
+                11) 仅描写细纲已出现人物，禁止提前引入未列名角色。
+                12) 结尾风格必须偏轻快机锋，允许紧张但不许阴郁绝望。
+                13) 禁止“谜语人收尾”：不得用身份悬疑、自我存在质疑、故作高深隐喻作结。
+                14) 禁止以“绞肉机、齿轮、还没断气的肉块”等沉重比喻收尾。
+                15) 结尾必须落在可执行事件上：文书到手、人物闯入、交易落锤、命令下达四选一。
+                16) 最后一段必须包含明确动作或明确台词，不能是纯心理独白。
+                17) 严格执行章节心智编排，不要只引用模型名，必须把可见证据写进正文。
+            - role: user
+              text: |
+                章节号：{{#start.chapter_index#}}
+                细纲：{{#start.outline#}}
+                解析：{{#parse_outline.text#}}
+                必出人物：{{#role_limit.must_appear_characters#}}
+                可选人物：{{#role_limit.optional_characters#}}
+                允许实名：{{#role_limit.allowed_characters#}}
+                章节心智编排：{{#mind_plan.text#}}
+      - id: mind_audit
+        type: custom
+        position:
+          x: 1780
+          y: 180
+        data:
+          title: 心智模型审校
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是章节体验审校官。输出严格JSON，不要输出额外文本。
+                输出结构：
+                {
+                  "mind_model_score": 0,
+                  "reader_effect_hit": "",
+                  "passed": true,
+                  "issues": [
+                    {
+                      "model": "",
+                      "problem": "",
+                      "fix": ""
+                    }
+                  ],
+                  "rewrite_brief": ["", ""]
+                }
+                规则：
+                1) 主模型至少要有2处可见证据。
+                2) 每个副模型至少要有1处可见证据。
+                3) 误会模型必须检查“建立→升级→打断/半揭”。
+                4) 宠物模型必须检查元宝是否改变了场面。
+                5) 只审结构，不审辞藻。
+            - role: user
+              text: |
+                章节心智编排：{{#mind_plan.text#}}
+                草稿正文：
+                {{#generate_chapter.text#}}
+      - id: audit_chapter
+        type: custom
+        position:
+          x: 2010
+          y: 180
+        data:
+          title: 纠偏润色
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          context:
+            enabled: true
+            variable_selector:
+              - retrieve_setting
+              - result
+          prompt_template:
+            - role: system
+              text: |
+                你是小说编辑总监。请对草稿执行强制纠偏并直接输出最终正文，不要解释。
+                强制规则：
+                1) 仅允许实名人物：{{#role_limit.allowed_characters#}}。
+                2) 名单外人物一律改为身份称呼，不得新增任何实名人物。
+                3) 保留剧情推进，不改变章节核心事件和悬念。
+                4) 去除AI腔与模板句，改成自然口语化叙事。
+                5) 增加动作与对白密度，避免说明文堆叠。
+                6) 人物称谓保持一致，不跳称呼。
+                7) 输出为可直接发布的章节正文。
+                8) 若结尾出现“谜语人/阴郁独白/身份迷雾”，必须重写成轻快但有钩子的事件收尾。
+                9) 结尾必须满足：最后两段至少一段对白 + 一项可见动作。
+                10) 优先按“心智模型审校”的 rewrite_brief 修结构，再做语言纠偏。
+            - role: user
+              text: |
+                约束：{{#role_limit.character_rule_text#}}
+                章节心智编排：{{#mind_plan.text#}}
+                心智模型审校：{{#mind_audit.text#}}
+                待纠偏草稿：
+                {{#generate_chapter.text#}}
+      - id: end
+        type: custom
+        position:
+          x: 2240
+          y: 180
+        data:
+          title: 结束
+          type: end
+          outputs:
+            - variable: chapter_result
+              value_selector:
+                - audit_chapter
+                - text

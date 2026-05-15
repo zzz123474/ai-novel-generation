@@ -1,0 +1,464 @@
+app:
+  description: 基于设定集与细纲的RAG小说章节生成MVP
+  icon: 📚
+  icon_background: "#EAF2FF"
+  mode: workflow
+  name: 大雍小说生成体-MVP
+  use_icon_as_answer_icon: false
+dependencies: []
+kind: app
+version: 0.1.0
+workflow:
+  conversation_variables: []
+  environment_variables: []
+  features:
+    opening_statement: ""
+    retriever_resource:
+      enabled: true
+    sensitive_word_avoidance:
+      enabled: false
+    suggested_questions: []
+    suggested_questions_after_answer:
+      enabled: false
+    text_to_speech:
+      enabled: false
+    speech_to_text:
+      enabled: false
+    file_upload:
+      enabled: false
+    follow_up:
+      enabled: false
+  graph:
+    edges:
+      - id: e-start-parse
+        source: start-node
+        sourceHandle: source
+        target: llm-parse-outline
+        targetHandle: target
+      - id: e-parse-recall
+        source: llm-parse-outline
+        sourceHandle: source
+        target: retrieval-setting
+        targetHandle: target
+      - id: e-recall-rolelimit
+        source: retrieval-setting
+        sourceHandle: source
+        target: code-role-limit
+        targetHandle: target
+      - id: e-rolelimit-generate
+        source: code-role-limit
+        sourceHandle: source
+        target: llm-character-guard
+        targetHandle: target
+      - id: e-guard-mind-plan
+        source: llm-character-guard
+        sourceHandle: source
+        target: llm-mind-plan
+        targetHandle: target
+      - id: e-mind-plan-generate
+        source: llm-mind-plan
+        sourceHandle: source
+        target: llm-generate-chapter
+        targetHandle: target
+      - id: e-generate-mind-audit
+        source: llm-generate-chapter
+        sourceHandle: source
+        target: llm-mind-audit
+        targetHandle: target
+      - id: e-mind-audit-audit
+        source: llm-mind-audit
+        sourceHandle: source
+        target: llm-audit
+        targetHandle: target
+      - id: e-audit-end
+        source: llm-audit
+        sourceHandle: source
+        target: end-node
+        targetHandle: target
+    nodes:
+      - id: start-node
+        type: custom
+        position:
+          x: 80
+          y: 220
+        data:
+          title: 开始
+          type: start
+          variables:
+            - label: 章节细纲
+              variable: outline
+              type: text-input
+              required: true
+              max_length: 8000
+            - label: 章节号
+              variable: chapter_index
+              type: text-input
+              required: true
+              max_length: 32
+            - label: 目标字数
+              variable: target_words
+              type: number
+              required: true
+              default: 2500
+      - id: llm-parse-outline
+        type: custom
+        position:
+          x: 360
+          y: 220
+        data:
+          title: 细纲结构化解析
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是小说策划编辑。请将用户细纲解析成严格JSON，不要输出额外文本。
+                输出字段：
+                {
+                  "chapter_goal": "本章推进目标",
+                  "scenes": [{"time":"", "location":"", "event":"", "participants":[""]}],
+                  "candidate_characters": [""],
+                  "must_conflicts": [""],
+                  "hooks": [""]
+                }
+            - role: user
+              text: |
+                章节号：{{#start-node.chapter_index#}}
+                细纲：
+                {{#start-node.outline#}}
+      - id: retrieval-setting
+        type: custom
+        position:
+          x: 670
+          y: 220
+        data:
+          title: 设定检索
+          type: knowledge-retrieval
+          query_variable_selector:
+            - llm-parse-outline
+            - text
+          retrieval_mode: multiple
+          multiple_retrieval_config:
+            top_k: 6
+            score_threshold: 0.55
+            reranking_enable: false
+          dataset_ids:
+            - REPLACE_WITH_世界观库_ID
+            - REPLACE_WITH_官制称谓库_ID
+            - REPLACE_WITH_人物设定库_ID
+      - id: code-role-limit
+        type: custom
+        position:
+          x: 980
+          y: 220
+        data:
+          title: 人物出场约束计算
+          type: code
+          code_language: python3
+          outputs:
+            must_appear_characters:
+              type: array[string]
+            optional_characters:
+              type: array[string]
+            max_characters_in_chapter:
+              type: number
+            allowed_characters:
+              type: array[string]
+            character_rule_text:
+              type: string
+          variables:
+            - variable: parsed_outline
+              value_selector:
+                - llm-parse-outline
+                - text
+            - variable: kb_context
+              value_selector:
+                - retrieval-setting
+                - result
+            - variable: outline_text
+              value_selector:
+                - start-node
+                - outline
+          code: |
+            import json
+            import re
+
+            def normalize_name(name):
+                n = re.sub(r"[\\s\\u3000]+", "", str(name))
+                return n[:12]
+
+            def main(parsed_outline: str, kb_context, outline_text: str):
+                try:
+                    data = json.loads(parsed_outline)
+                except Exception:
+                    data = {"candidate_characters": [], "scenes": []}
+                candidates = data.get("candidate_characters", []) or []
+                scene_people = []
+                for s in data.get("scenes", []) or []:
+                    ps = s.get("participants", []) if isinstance(s, dict) else []
+                    scene_people.extend(ps if isinstance(ps, list) else [])
+                merged = []
+                for n in candidates + scene_people:
+                    if not n:
+                        continue
+                    nn = normalize_name(n)
+                    if nn and nn not in merged:
+                        merged.append(nn)
+                core = ["顾长风", "沈未央", "牛壮", "顾庭轩", "元宝", "崔挽", "萧长歌", "叶红缨", "沈渊"]
+                for n in core:
+                    if n in str(outline_text) and n not in merged:
+                        merged.append(n)
+                if not merged:
+                    merged = ["顾长风"]
+                must_appear = merged[:5] if len(merged) > 5 else merged
+                optional = merged[5:] if len(merged) > 5 else []
+                min_needed = max(3, len(must_appear))
+                max_cap = min(7, max(min_needed, len(must_appear) + 1))
+                allowed = merged[:max_cap]
+                rule = "仅允许实名人物：" + "、".join(allowed) + "。名单外人物只能以角色称呼出现，如伙计、侍女、护卫、掌柜，不得出现新的人名。"
+                return {
+                    "must_appear_characters": must_appear,
+                    "optional_characters": optional,
+                    "max_characters_in_chapter": max_cap,
+                    "allowed_characters": allowed,
+                    "character_rule_text": rule
+                }
+      - id: llm-character-guard
+        type: custom
+        position:
+          x: 1160
+          y: 220
+        data:
+          title: 人物名单守卫
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是章节约束编排器。输出严格JSON，不要输出其他文本。
+                输出结构：
+                {
+                  "allowed_characters": [""],
+                  "must_appear_characters": [""],
+                  "character_rule_text": ""
+                }
+            - role: user
+              text: |
+                allowed_characters={{#code-role-limit.allowed_characters#}}
+                must_appear_characters={{#code-role-limit.must_appear_characters#}}
+                character_rule_text={{#code-role-limit.character_rule_text#}}
+      - id: llm-mind-plan
+        type: custom
+        position:
+          x: 1380
+          y: 220
+        data:
+          title: 章节心智编排
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是网文章节导演。你负责先编排本章的读者体验，再把计划交给写手。
+                输出严格JSON，不要输出额外文本。
+                输出结构：
+                {
+                  "chapter_type": "",
+                  "reader_effect": "",
+                  "primary_model": "",
+                  "secondary_models": ["", ""],
+                  "scene_beats": [
+                    {
+                      "scene": "",
+                      "goal": "",
+                      "model_usage": "",
+                      "visible_evidence": ["", ""]
+                    }
+                  ],
+                  "ending_hook_plan": "",
+                  "mind_model_rule_text": ""
+                }
+                规则：
+                1) 每章只允许1个主模型+2个副模型。
+                2) 优先使用以下模型：M1双轨制男主、M2信息阶梯叙事、M3扮猪吃虎递进、M4宠物喜剧工具、M5误会导致型幽默、M6多功能场景嵌套、M7冰山式信息释放、M8侧面烘托、M9视觉替代说明、M10断崖式情绪切换。
+                3) 前10章M1必须可见；连续2章不得没有M4；第一卷前10章的M3只能预演。
+                4) 必须把“可见证据”写具体，不能只写抽象标签。
+            - role: user
+              text: |
+                章节号：{{#start-node.chapter_index#}}
+                细纲：{{#start-node.outline#}}
+                结构化解析：{{#llm-parse-outline.text#}}
+                必出人物：{{#code-role-limit.must_appear_characters#}}
+                可选人物：{{#code-role-limit.optional_characters#}}
+                允许实名：{{#code-role-limit.allowed_characters#}}
+      - id: llm-generate-chapter
+        type: custom
+        position:
+          x: 1610
+          y: 220
+        data:
+          title: 正文生成
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.8
+          context:
+            enabled: true
+            variable_selector:
+              - retrieval-setting
+              - result
+          prompt_template:
+            - role: system
+              text: |
+                你是起点架空历史写手，按约束生成中文小说章节正文。
+                强约束：
+                1) 必须遵守检索上下文中的设定，不得引入冲突信息。
+                2) 文风：男频连载感，快节奏，冲突密，对话充足。
+                3) 顾长风需体现懒而聪明、被迫营业；沈未央需体现外柔内刚、冷而不僵。
+                4) 本章人物总出场数不得超过 {{#code-role-limit.max_characters_in_chapter#}}。
+                5) {{#code-role-limit.character_rule_text#}}
+                6) 若需临时人物，只能用身份称呼，不得命名。
+                7) 禁止出现“命运齿轮、在这一刻、本章将、不由得、嘴角微微上扬”等AI腔模板句。
+                8) 每400字至少包含1段有效对话，避免说明文口吻。
+                9) 字数控制在 {{#start-node.target_words#}} ± 200。
+                10) 结尾必须留悬念。
+                11) 结尾风格必须偏轻快机锋，允许紧张但不许阴郁绝望。
+                12) 禁止“谜语人收尾”：不得用身份悬疑、自我存在质疑、故作高深隐喻作结。
+                13) 禁止以“绞肉机、齿轮、还没断气的肉块”等沉重比喻收尾。
+                14) 结尾必须落在可执行事件上：文书到手、人物闯入、交易落锤、命令下达四选一。
+                15) 最后一段必须包含明确动作或明确台词，不能是纯心理独白。
+                16) 严格执行章节心智编排，不要只引用模型名，必须把可见证据写进正文。
+                只输出正文，不要解释。
+            - role: user
+              text: |
+                章节号：{{#start-node.chapter_index#}}
+                细纲：{{#start-node.outline#}}
+                结构化解析：{{#llm-parse-outline.text#}}
+                必出人物：{{#code-role-limit.must_appear_characters#}}
+                可选人物：{{#code-role-limit.optional_characters#}}
+                允许实名：{{#code-role-limit.allowed_characters#}}
+                章节心智编排：{{#llm-mind-plan.text#}}
+      - id: llm-mind-audit
+        type: custom
+        position:
+          x: 1840
+          y: 220
+        data:
+          title: 心智模型审校
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          context:
+            enabled: false
+          prompt_template:
+            - role: system
+              text: |
+                你是章节体验审校官。检查正文是否真正执行了心智模型编排。
+                输出严格JSON，不要输出额外文本。
+                输出结构：
+                {
+                  "mind_model_score": 0,
+                  "reader_effect_hit": "",
+                  "passed": true,
+                  "issues": [
+                    {
+                      "model": "",
+                      "problem": "",
+                      "fix": ""
+                    }
+                  ],
+                  "rewrite_brief": ["", ""]
+                }
+                规则：
+                1) 优先检查主模型是否至少有2处可见证据。
+                2) 检查副模型是否各自至少有1处可见证据。
+                3) 若误会模型被选中，必须检查是否存在“建立→升级→打断/半揭”。
+                4) 若宠物模型被选中，必须检查元宝是否真正改变了场面。
+                5) 只给结构问题，不评价辞藻。
+            - role: user
+              text: |
+                章节心智编排：{{#llm-mind-plan.text#}}
+                草稿正文：
+                {{#llm-generate-chapter.text#}}
+      - id: llm-audit
+        type: custom
+        position:
+          x: 2070
+          y: 220
+        data:
+          title: 纠偏润色
+          type: llm
+          model:
+            provider: openai_api_compatible
+            name: Qwen3
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          context:
+            enabled: true
+            variable_selector:
+              - retrieval-setting
+              - result
+          prompt_template:
+            - role: system
+              text: |
+                你是小说编辑总监。请对草稿执行强制纠偏并直接输出最终正文，不要解释。
+                强制规则：
+                1) 仅允许实名人物：{{#code-role-limit.allowed_characters#}}。
+                2) 名单外人物一律改为身份称呼，不得新增任何实名人物。
+                3) 保留剧情推进，不改变章节核心事件和悬念。
+                4) 去除AI腔与模板句，改成自然口语化叙事。
+                5) 增加动作与对白密度，避免说明文堆叠。
+                6) 人物称谓保持一致，不跳称呼。
+                7) 输出为可直接发布的章节正文。
+                8) 若结尾出现“谜语人/阴郁独白/身份迷雾”，必须重写成轻快但有钩子的事件收尾。
+                9) 结尾必须满足：最后两段至少一段对白 + 一项可见动作。
+                10) 优先按“心智模型审校”的 rewrite_brief 修结构，再做语言纠偏。
+            - role: user
+              text: |
+                约束：{{#code-role-limit.character_rule_text#}}
+                章节心智编排：{{#llm-mind-plan.text#}}
+                心智模型审校：{{#llm-mind-audit.text#}}
+                待纠偏草稿：
+                {{#llm-generate-chapter.text#}}
+      - id: end-node
+        type: custom
+        position:
+          x: 2290
+          y: 220
+        data:
+          title: 结束
+          type: end
+          outputs:
+            - variable: chapter_text
+              value_selector:
+                - llm-audit
+                - text
